@@ -1,10 +1,28 @@
 # Plex Album Merger
 # Scans for duplicate albums with the same name and merges them if all files are in the same folder.
 
+#
+# Usage:
+#   .\Merge-PlexAlbums.ps1 -PlexToken <token> [-PlexUrl http://server:32400] [-LibraryName Music]
+# The token can also come from the PLEX_TOKEN environment variable, so it never has to be
+# written into this file.
+
+param(
+    [string] $PlexUrl = $(if ($env:PLEX_URL) { $env:PLEX_URL } else { "http://localhost:32400" }),
+    [string] $PlexToken = $env:PLEX_TOKEN,
+    [string] $LibraryName = "Music"
+)
+
+if (-not $PlexToken) {
+    Write-Host "No Plex token given. Pass -PlexToken or set the PLEX_TOKEN environment variable." -ForegroundColor Red
+    Write-Host "To find your Plex token: https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/"
+    exit 1
+}
+
 # Configuration
-$PLEX_URL = "http://localhost:32400"  # Change to your Plex server URL
-$PLEX_TOKEN = "XXXXXXX"  # Get from Plex settings
-$MUSIC_LIBRARY_NAME = "Music"  # Change to your music library name
+$PLEX_URL = $PlexUrl.TrimEnd('/')
+$PLEX_TOKEN = $PlexToken
+$MUSIC_LIBRARY_NAME = $LibraryName
 
 
 function Get-PlexHeaders {
@@ -84,7 +102,7 @@ function Get-AlbumFolder {
     param($Album)
     
     try {
-        $tracks = Get-AlbumTracks -AlbumKey $Album.key
+        $tracks = @(Get-AlbumTracks -AlbumKey $Album.key)
         
         if ($tracks -and $tracks.Count -gt 0) {
             return Get-FolderPath -Track $tracks[0]
@@ -219,7 +237,7 @@ function Merge-Albums {
             # PUT request to merge endpoint
             $mergeUrl = "$PLEX_URL/library/metadata/$($primary.ratingKey)/merge?ids=$mergeIds"
             Invoke-RestMethod -Uri $mergeUrl -Method Put -Headers $headers -TimeoutSec 30 | Out-Null
-            Write-Host "  ✅ Merge successful!" -ForegroundColor Green
+            Write-Host "  Merge successful!" -ForegroundColor Green
             return $true
         }
         catch {
@@ -235,9 +253,9 @@ function Merge-Albums {
 }
 
 # Main Script
-Write-Host "=" * 80 -ForegroundColor Cyan
+Write-Host ("=" * 80) -ForegroundColor Cyan
 Write-Host "Plex Album Merger" -ForegroundColor Cyan
-Write-Host "=" * 80 -ForegroundColor Cyan
+Write-Host ("=" * 80) -ForegroundColor Cyan
 
 try {
     # Connect to Plex
@@ -247,7 +265,7 @@ try {
     
     # Get all albums
     Write-Host "`nScanning albums..."
-    $albums = Get-AllAlbums -LibraryKey $libraryKey
+    $albums = @(Get-AllAlbums -LibraryKey $libraryKey)
     Write-Host "Found $($albums.Count) total albums" -ForegroundColor Green
     
     # Find duplicates
@@ -269,8 +287,10 @@ try {
     $progress = 0
     foreach ($key in $duplicates.Keys) {
         $progress++
-        $folder = $key.Split('|')[0]
-        Write-Progress -Activity "Analyzing duplicates" -Status "Processing $($key.Split('|')[1])" -PercentComplete (($progress / $duplicates.Count) * 100)
+        $parts = $key.Split([char[]]"|", 2)
+        $folder = $parts[0]
+        $title = $parts[1]
+        Write-Progress -Activity "Analyzing duplicates" -Status "Processing $title" -PercentComplete (($progress / $duplicates.Count) * 100)
         
         $albumGroup = $duplicates[$key]
         $folderCheck = Test-SameFolder -Albums $albumGroup
@@ -294,7 +314,7 @@ try {
     Write-Progress -Activity "Analyzing duplicates" -Completed
     
     # Display summary
-    Write-Host "`n" + ("=" * 80) -ForegroundColor Cyan
+    Write-Host ("`n" + ("=" * 80)) -ForegroundColor Cyan
     Write-Host "SUMMARY" -ForegroundColor Cyan
     Write-Host ("=" * 80) -ForegroundColor Cyan
     Write-Host "Albums that CAN be merged (same folder): $($mergeable.Count)" -ForegroundColor Green
@@ -302,7 +322,7 @@ try {
     
     # Show mergeable albums
     if ($mergeable.Count -gt 0) {
-        Write-Host "`n" + ("=" * 80) -ForegroundColor Green
+        Write-Host ("`n" + ("=" * 80)) -ForegroundColor Green
         Write-Host "ALBUMS READY TO MERGE:" -ForegroundColor Green
         Write-Host ("=" * 80) -ForegroundColor Green
         
@@ -312,7 +332,7 @@ try {
             
             $i = 1
             foreach ($album in $item.Albums) {
-                $trackCount = (Get-AlbumTracks -AlbumKey $album.key).Count
+                $trackCount = @(Get-AlbumTracks -AlbumKey $album.key).Count
                 Write-Host "  [$i] Tracks: $trackCount | ID: $($album.ratingKey)" -ForegroundColor Gray
                 $i++
             }
@@ -321,7 +341,7 @@ try {
     
     # Show non-mergeable albums
     if ($notMergeable.Count -gt 0) {
-        Write-Host "`n" + ("=" * 80) -ForegroundColor Yellow
+        Write-Host ("`n" + ("=" * 80)) -ForegroundColor Yellow
         Write-Host "ALBUMS IN DIFFERENT FOLDERS (NOT MERGING):" -ForegroundColor Yellow
         Write-Host ("=" * 80) -ForegroundColor Yellow
         
@@ -336,7 +356,7 @@ try {
     
     # Ask for confirmation
     if ($mergeable.Count -gt 0) {
-        Write-Host "`n" + ("=" * 80) -ForegroundColor Cyan
+        Write-Host ("`n" + ("=" * 80)) -ForegroundColor Cyan
         $response = Read-Host "`nMerge $($mergeable.Count) duplicate album(s)? (yes/no)"
         
         if ($response -eq "yes") {
@@ -350,7 +370,7 @@ try {
                 }
             }
             
-            Write-Host "`n" + ("=" * 80) -ForegroundColor Green
+            Write-Host ("`n" + ("=" * 80)) -ForegroundColor Green
             Write-Host "Successfully merged $mergedCount album(s)!" -ForegroundColor Green
             Write-Host "Refreshing library metadata..." -ForegroundColor Cyan
             
