@@ -33,10 +33,17 @@ if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
     Write-Error "ffprobe not found. Install ffmpeg and ensure ffprobe is in PATH."
     exit 2
 }
+if ($Convert -and -not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+    Write-Error "ffmpeg not found. Install ffmpeg and ensure it is in PATH."
+    exit 2
+}
+
+# Resolve to a full path so output paths can be compared with source paths
+$Path = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
 
 # Collect files
 $searchParams = @{
-    Path   = $Path
+    LiteralPath = $Path
     Filter = '*.m4a'
     File   = $true
 }
@@ -80,8 +87,13 @@ if ($Convert) {
         $outRoot = (Get-Item -LiteralPath $OutputDir).FullName
     }
     else {
-        $outRoot = $Path
+        $outRoot = $null
     }
+
+    # Pick the AAC encoder once: prefer libfdk_aac if this ffmpeg build has it
+    $ffmpegEnc = 'aac'
+    $encList = (& ffmpeg -hide_banner -encoders 2>&1) -join "`n"
+    if ($encList -match 'libfdk_aac') { $ffmpegEnc = 'libfdk_aac' }
 
     foreach ($row in $results) {
         $src = $row.File
@@ -107,56 +119,64 @@ if ($Convert) {
 
         $srcFile = Get-Item -LiteralPath $src
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($srcFile.Name)
-        $outFile = Join-Path $outRoot ($baseName + '.m4a')
+        # Write next to the source, or under -OutputDir keeping the folder structure
+        # below -Path, so files with the same name in different folders don't collide
+        if ($outRoot) {
+            $relativeDir = $srcFile.DirectoryName.Substring($Path.TrimEnd('\').Length).TrimStart('\')
+            $outDir = Join-Path $outRoot $relativeDir
+        }
+        else {
+            $outDir = $srcFile.DirectoryName
+        }
+        $outFile = Join-Path $outDir ($baseName + '.m4a')
 
         # Manage collisions / in-place overwrite
         $useTemp = $false
-        if ((Get-Item -LiteralPath $outFile -ErrorAction SilentlyContinue) -and ($srcFile.FullName -eq (Get-Item -LiteralPath $outFile).FullName) -and $KeepOriginal) {
-            $outFile = Join-Path $outRoot ($baseName + '_converted.m4a')
-        }
-        elseif ($srcFile.FullName -eq $outFile -and -not $KeepOriginal) {
-            $useTemp = $true
-            $outFile = Join-Path $srcFile.DirectoryName ([System.IO.Path]::GetRandomFileName() + '.m4a')
+        if ($srcFile.FullName -eq $outFile) {
+            if ($KeepOriginal) {
+                $outFile = Join-Path $outDir ($baseName + '_converted.m4a')
+            }
+            else {
+                # ffmpeg cannot write over its own input: convert to a temp file, then replace the original
+                $useTemp = $true
+                $outFile = Join-Path $outDir ([System.IO.Path]::GetRandomFileName() + '.m4a')
+            }
         }
 
         # Build ffmpeg args
         if ($effective -eq 'aac') {
-            # Prefer libfdk_aac if available
-            $ffmpegEnc = 'aac'
-            try {
-                $encList = (& ffmpeg -hide_banner -encoders 2>&1) -join "`n"
-                if ($encList -match 'libfdk_aac') { $ffmpegEnc = 'libfdk_aac' }
-            }
-            catch {
-                $ffmpegEnc = 'aac'
-            }
             $audioArgs = @('-c:a', $ffmpegEnc, '-b:a', '256k')
         }
         else {
             $audioArgs = @('-c:a', 'alac')
         }
 
-        $ffmpegArgs = @('-y', '-i', $src, '-vn') + $audioArgs + @('-movflags', 'use_metadata_tags', $outFile)
+        # Note: -movflags use_metadata_tags keeps custom tags but ffmpeg then drops embedded cover art
+        $ffmpegArgs = @('-hide_banner', '-loglevel', 'error', '-y', '-i', $src, '-vn') + $audioArgs + @('-movflags', 'use_metadata_tags', $outFile)
 
         Write-Output "Converting:`n  Source: $src`n  Detected codec: $detected -> target: $effective`n  Output: $outFile"
 
         if ($DryRun) {
             $quotedArgs = $ffmpegArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
-            Write-Output "DRY RUN: ffmpeg " + ($quotedArgs -join ' ')
+            Write-Output ("DRY RUN: ffmpeg " + ($quotedArgs -join ' '))
             continue
         }
         else {
+            if (-not (Test-Path -LiteralPath $outDir)) {
+                New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+            }
             try {
                 & ffmpeg @ffmpegArgs
                 $code = $LASTEXITCODE
             }
             catch {
-                Write-Warning "ffmpeg invocation failed for $src: $($_)"
+                Write-Warning "ffmpeg invocation failed for $($src): $($_)"
                 continue
             }
 
             if ($code -ne 0) {
                 Write-Warning "ffmpeg failed for $src (exit $code). Skipping."
+                if ($useTemp) { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
                 continue
             }
         }
