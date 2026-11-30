@@ -1,14 +1,34 @@
-$musicFolder = "D:\Videos\Movies"
+# Renames every .mp3old file in the music folder (and its subfolders) back to .mp3.
+# Unlike Remove-mp3old.ps1, this does not check for FLAC files: every .mp3old is restored.
+#
+# Usage:
+#   .\Rename-mp3s.ps1 -WhatIf            # preview
+#   .\Rename-mp3s.ps1 -Path "D:\Music"
 
-# Get all directories in Music folder
-# Consider adding the -Filter option to perform the rename in small batches.
-# -Filter a* would return all folders that start with the letter A.
-$folders = Get-Childitem -LiteralPath $musicFolder -Directory
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
+    [string] $Path = "D:\Music"
+)
 
-# Renames with -WhatIf (preview only): remove -WhatIf to actually rename.
-# $folder.FullName with -LiteralPath: in Windows PowerShell 5.1 a DirectoryInfo passed to -Path
-# becomes just the folder name, and names with [ ] are wildcards. -File so folders whose names
-# contain "remux" aren't renamed too.
-foreach ($folder in $folders) {
-    Get-ChildItem -LiteralPath $folder.FullName -Recurse -File -Filter "*remux*" | Rename-Item -NewName { [io.path]::ChangeExtension($_.name, "remux") } -WhatIf
+$renamed = 0
+$skipped = 0
+
+Get-ChildItem -LiteralPath $Path -Recurse -File -Filter "*.mp3old" | ForEach-Object {
+    $newName = [io.path]::ChangeExtension($_.Name, "mp3")
+    $target = Join-Path $_.DirectoryName $newName
+
+    # Don't overwrite an .mp3 that already exists
+    if (Test-Path -LiteralPath $target) {
+        Write-Warning "Skipping '$($_.FullName)': '$newName' already exists."
+        $skipped++
+        return
+    }
+
+    if ($PSCmdlet.ShouldProcess($_.FullName, "Rename to $newName")) {
+        Rename-Item -LiteralPath $_.FullName -NewName $newName
+        $renamed++
+    }
 }
+
+Write-Output "$renamed files renamed to .mp3, $skipped skipped."
