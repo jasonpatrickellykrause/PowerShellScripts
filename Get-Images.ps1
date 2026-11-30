@@ -37,7 +37,8 @@ function Get-Images {
     $SourceFolders = @('e:\pictures\001','e:\pictures\005')
     $RootFolder    = 'd:\sandbox\pics'
     Get-Images $SourceFolders | % {
-        $YearTaken = $_.DateTaken.Split('/')[2].Split(' ')[0]
+        if (-not $_.DateTaken) { return } # skip images without a date taken
+        $YearTaken = $_.DateTaken.Year
         if (-not (Test-Path -Path "$RootFolder\$YearTaken")) { 
             "Creating folder '$RootFolder\$YearTaken'"
             New-Item -Path "$RootFolder\$YearTaken" -ItemType Directory -Force -Confirm:$false
@@ -78,56 +79,65 @@ function Get-Images {
     [CmdletBinding()] 
     Param(
         [Parameter(Mandatory = $true, Position = 0)]
-        [ValidateScript({ (Test-Path -Path $_) })]
+        [ValidateScript({ (Test-Path -LiteralPath $_ -PathType Container) })]
         [String[]]$Source, 
         [Parameter(Mandatory = $false, Position = 1)]
         [String[]]$Extension = @('.jpg', '.gif')
     )
 
      
-    # Get folder list
+    # Normalize extensions to start with a dot
+    $Extension = @($Extension | % { if ($_.StartsWith('.')) { $_ } else { ".$_" } })
+
+    # Get folder list (full paths: Shell.Application can't open relative paths)
     $Folders = @()
-    $Duration = Measure-Command { 
-        $Source | % { $Folders += (Get-ChildItem -Path $Source -Recurse -Directory -Force).FullName }
+    $Duration = Measure-Command {
+        foreach ($Folder in $Source) {
+            $Root = (Resolve-Path -LiteralPath $Folder).ProviderPath
+            $Folders += $Root
+            $Folders += @(Get-ChildItem -LiteralPath $Root -Recurse -Directory -Force | % { $_.FullName })
+        }
     }
     Write-Verbose "Got '$($Folders.Count)' folder(s) in $($Duration.Minutes):$($Duration.Seconds) mm:ss"
-    $Folders += $Source
 
-    $Images = @()
+    # Read properties by canonical name: the numeric getDetailsOf column indexes differ
+    # between Windows versions (on Windows 11, 156 is "Document ID", not the extension).
+    # Dates come back in UTC.
+    function Get-LocalDate($Value) { if ($Value) { ([datetime]$Value).ToLocalTime() } }
+
     $objShell = New-Object -ComObject Shell.Application
-    $Folders | % {
+    foreach ($FolderPath in $Folders) {
 
-        $objFolder = $objShell.namespace($_)
-        foreach ($File in $objFolder.items()) { 
+        $objFolder = $objShell.namespace($FolderPath)
+        if (-not $objFolder) { Write-Warning "Could not open folder '$FolderPath'"; continue }
 
-            if ($objFolder.getDetailsOf($File, 156) -in $Extension) {
+        foreach ($File in $objFolder.items()) {
 
-                Write-Verbose "Processing file '$($File.Path)'"
-                $Props = [ordered]@{
-                    Name          = $File.Name
-                    FullName      = $File.Path
-                    Size          = $File.Size
-                    Type          = $File.Type
-                    Extension     = $objFolder.getDetailsOf($File, 156)
-                    DateCreated   = $objFolder.getDetailsOf($File, 3)
-                    DateModified  = $objFolder.getDetailsOf($File, 4)
-                    DateAccessed  = $objFolder.getDetailsOf($File, 5)
-                    DateTaken     = $objFolder.getDetailsOf($File, 12)
-                    CameraModel   = $objFolder.getDetailsOf($File, 30)
-                    CameraMaker   = $objFolder.getDetailsOf($File, 32)
-                    BitDepth      = [int]$objFolder.getDetailsOf($File, 165)
-                    HorizontalRes = $objFolder.getDetailsOf($File, 166)
-                    VerticalRes   = $objFolder.getDetailsOf($File, 168)
-                    Width         = $objFolder.getDetailsOf($File, 167)
-                    Height        = $objFolder.getDetailsOf($File, 169)
-                }
-                $Images += New-Object -TypeName psobject -Property $Props
+            $FileExtension = $File.ExtendedProperty('System.FileExtension')
+            if ($File.IsFolder -or $FileExtension -notin $Extension) { continue }
 
-            } # if $Extension
+            Write-Verbose "Processing file '$($File.Path)'"
+            [pscustomobject][ordered]@{
+                Name          = $File.Name
+                FullName      = $File.Path
+                Size          = $File.Size
+                Type          = $File.Type
+                Extension     = $FileExtension
+                DateModified  = Get-LocalDate $File.ExtendedProperty('System.DateModified')
+                DateCreated   = Get-LocalDate $File.ExtendedProperty('System.DateCreated')
+                DateAccessed  = Get-LocalDate $File.ExtendedProperty('System.DateAccessed')
+                DateTaken     = Get-LocalDate $File.ExtendedProperty('System.Photo.DateTaken')
+                CameraModel   = $File.ExtendedProperty('System.Photo.CameraModel')
+                CameraMaker   = $File.ExtendedProperty('System.Photo.CameraManufacturer')
+                BitDepth      = $File.ExtendedProperty('System.Image.BitDepth')
+                HorizontalRes = $File.ExtendedProperty('System.Image.HorizontalResolution')
+                VerticalRes   = $File.ExtendedProperty('System.Image.VerticalResolution')
+                Width         = $File.ExtendedProperty('System.Image.HorizontalSize')
+                Height        = $File.ExtendedProperty('System.Image.VerticalSize')
+            }
 
         } # foreach $File
 
     } # foreach $Folder
-    $Images
 
 } # function
