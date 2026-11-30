@@ -3,7 +3,7 @@
 # dir *.jpg | % { Rename-Photo $_.FullName "iPhoneLB" "Martinique" }
 
 function rename-photo(
-	[ValidateScript({ Test-Path $_ })][string]$fileName,
+	[string]$fileName,
 	[String]$device,
 	[String]$location,
 	[int]$AddHours) {
@@ -14,7 +14,8 @@ function rename-photo(
 		return;
 	}
 
-	if ((Test-Path $fileName) -eq $false) {
+	# -LiteralPath so names containing [ ] are not treated as wildcards
+	if ((Test-Path -LiteralPath $fileName -PathType Leaf) -eq $false) {
 		write-host "File not found $fileName!" -foregroundcolor "red"
 		write-host 'Full example: dir *.jpg | % { Rename-Photo $_.FullName "iPhoneLB" "Martinique" }'
 		return;
@@ -32,42 +33,46 @@ function rename-photo(
 		return;
 	}
 
-	$null = [reflection.assembly]::LoadWithPartialName("System.Drawing")
-	$pic = New-Object System.Drawing.Bitmap($fileName)
+	$file = Get-Item -LiteralPath $fileName
+	$exactDate = $null
 
 	# via http://stackoverflow.com/questions/6834259/how-can-i-get-programmatic-access-to-the-date-taken-field-of-an-image-or-video
-	$bitearr = $pic.GetPropertyItem(36867).Value # Date Taken
-
-	$pic.Dispose()
-
-	if ($bitearr -ne $null) {
-
-		$string = [System.Text.Encoding]::ASCII.GetString($bitearr)
-		$exactDate = [datetime]::ParseExact($string, "yyyy:MM:dd HH:mm:ss`0", $Null)
-
+	# GetPropertyItem throws when the photo has no "Date taken", and the image must be disposed
+	# even then, or the file stays locked and the rename below fails.
+	Add-Type -AssemblyName System.Drawing
+	$stream = $null
+	$pic = $null
+	try {
+		$stream = [System.IO.File]::OpenRead($file.FullName)
+		$pic = [System.Drawing.Image]::FromStream($stream, $false, $false)
+		if ($pic.PropertyIdList -contains 36867) {
+			$string = [System.Text.Encoding]::ASCII.GetString($pic.GetPropertyItem(36867).Value).Trim([char]0, " ") # Date Taken
+			$parsed = [datetime]::MinValue
+			if ([datetime]::TryParseExact($string, "yyyy:MM:dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+				$exactDate = $parsed
+			}
+		}
 	}
- else {
+	catch {
+		# Not an image System.Drawing can read; fall back to the file date below
+	}
+	finally {
+		if ($pic) { $pic.Dispose() }
+		if ($stream) { $stream.Dispose() }
+	}
 
-		# we could not extract an EXIF "Date Taken".
-		# perhaps we can one of these dates instead.
-		# CreationTime              Property       datetime CreationTime {get;set;}
-		# CreationTimeUtc           Property       datetime CreationTimeUtc {get;set;}
-		# LastAccessTime            Property       datetime LastAccessTime {get;set;}
-		# LastAccessTimeUtc         Property       datetime LastAccessTimeUtc {get;set;}
-		# LastWriteTime             Property       datetime LastWriteTime {get;set;}
-		# LastWriteTimeUtc          Property       datetime LastWriteTimeUtc {get;set;}
-		dir $fileName | % { $exactDate = $_.LastWriteTime; }
+	if ($null -eq $exactDate) {
+		# we could not extract an EXIF "Date Taken", so use the time the file was last written
+		write-host "No date taken in $($file.Name); using its last write time." -foregroundcolor "yellow"
+		$exactDate = $file.LastWriteTime
 	}
 
 	if ($AddHours -ne 0) {
 		$exactDate = $exactDate.AddHours($AddHours)
 	}
 
-	$length = (dir $fileName | % length )
-	$extensionWithDot = [io.path]::GetExtension($FileName)
-	$newName = ("{0:yyyy-MM-dd-HH-mm-ss}_{1}_{2}_{3}{4}" -f $exactDate, $device, $location, $length, $extensionWithDot)
+	$newName = ("{0:yyyy-MM-dd-HH-mm-ss}_{1}_{2}_{3}{4}" -f $exactDate, $device, $location, $file.Length, $file.Extension)
 
 	write-host "Creating: $newName"
-	rename-item $fileName $newName
+	Rename-Item -LiteralPath $file.FullName -NewName $newName
 }
-
