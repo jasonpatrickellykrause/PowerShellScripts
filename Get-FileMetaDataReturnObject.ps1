@@ -53,24 +53,36 @@ Function Get-FileMetaData {
  #Requires -Version 2.0
  #>
   Param([string[]]$folder)
-  foreach ($sFolder in $folder) {
-    $a = 0
-    $objShell = New-Object -ComObject Shell.Application
-    $objFolder = $objShell.namespace($sFolder)
+  $objShell = New-Object -ComObject Shell.Application
+  # Shell inserts invisible left-to-right/right-to-left marks into dates and other values
+  $bidiMarks = '[‎‏‪-‮]'
 
-    foreach ($File in $objFolder.items()) { 
-      $FileMetaData = New-Object PSOBJECT
-      for ($a ; $a -le 266; $a++) { 
-        if ($objFolder.getDetailsOf($File, $a)) {
-          $hash += @{$($objFolder.getDetailsOf($objFolder.items, $a)) =
-            $($objFolder.getDetailsOf($File, $a)) 
-          }
-          $FileMetaData | Add-Member $hash
-          $hash.clear() 
-        } #end if
-      } #end for 
-      $a = 0
-      $FileMetaData
+  foreach ($sFolder in $folder) {
+    # Shell.Application needs a full path; a relative one returns $null
+    $sFolder = (Resolve-Path -LiteralPath $sFolder).ProviderPath
+    $objFolder = $objShell.namespace($sFolder)
+    if (-not $objFolder) { Write-Warning "Could not open folder '$sFolder'"; continue }
+
+    # Read the column names once per folder. The number of columns varies by Windows
+    # version (334 on Windows 11), so read until a run of empty headers instead of a fixed 266.
+    $columns = [ordered]@{}
+    $empty = 0
+    for ($a = 0; $empty -lt 50; $a++) {
+      $name = $objFolder.getDetailsOf($null, $a)
+      if ($name) {
+        $empty = 0
+        if (-not $columns.Contains($name)) { $columns[$name] = $a }
+      }
+      else { $empty++ }
+    }
+
+    foreach ($File in $objFolder.items()) {
+      $props = [ordered]@{}
+      foreach ($name in $columns.Keys) {
+        $value = $objFolder.getDetailsOf($File, $columns[$name])
+        if ($value) { $props[$name] = $value -replace $bidiMarks, '' }
+      }
+      [pscustomobject]$props
     } #end foreach $file
   } #end foreach $sfolder
 } #end Get-FileMetaData
