@@ -44,13 +44,14 @@ function Ensure-Admin {
 function Find-UninstallEntries {
 	# Look in 64-bit and 32-bit uninstall registry paths
 	$hives = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
-	$matches = @()
+	# Not $matches: that is an automatic variable the -match below overwrites
+	$found = @()
 	foreach ($hive in $hives) {
 		if (Test-Path $hive) {
 			Get-ChildItem -Path $hive -ErrorAction SilentlyContinue | ForEach-Object {
 				$props = Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue
-				if ($props -and $props.DisplayName -and ($props.DisplayName -match 'Windows Admin Center')) {
-					$matches += [PSCustomObject]@{
+				if ($props -and $props.PSObject.Properties['DisplayName'] -and ($props.DisplayName -match 'Windows Admin Center')) {
+					$found += [PSCustomObject]@{
 						DisplayName = $props.DisplayName
 						UninstallString = $props.UninstallString
 						RegistryPath = $_.PSPath
@@ -59,7 +60,7 @@ function Find-UninstallEntries {
 			}
 		}
 	}
-	return $matches
+	return , $found
 }
 
 function Run-UninstallString {
@@ -69,22 +70,16 @@ function Run-UninstallString {
 	if (-not $UninstallString) { return }
 
 	# Typical format: "MsiExec.exe /I{GUID}" or "msiexec /x {GUID} /qn"
-	if ($UninstallString -match 'msi?exec' -or $UninstallString -match 'MsiExec') {
-		# Extract the GUID or product code portion
-		$args = $UninstallString -replace '"',''
-		# If installer used /I (install) convert to /x (uninstall)
-		if ($args -match '/I' -and -not ($args -match '/x')) {
-			$args = $args -replace '/I','/x'
-		}
-		if ($Force) {
-			if ($args -notmatch '/qn') { $args += ' /qn' }
-			Write-Log "Starting silent uninstall: msiexec $args"
-			Start-Process -FilePath msiexec.exe -ArgumentList $args -Wait -NoNewWindow -ErrorAction SilentlyContinue
-		}
-		else {
-			Write-Log "Starting interactive uninstall: msiexec $args"
-			Start-Process -FilePath msiexec.exe -ArgumentList $args -Wait -NoNewWindow
-		}
+	if ($UninstallString -match 'msiexec' -and $UninstallString -match '\{[0-9A-Fa-f-]{36}\}') {
+		# Rebuild the arguments from the product code. The uninstall string starts with
+		# "MsiExec.exe" itself and often uses /I (install), so it can't be passed on as-is.
+		# ($msiArgs, not $args: $args is an automatic variable.)
+		$msiArgs = "/x $($Matches[0])"
+		if ($Force) { $msiArgs += ' /qn' }
+		Write-Log "Starting $(if ($Force) { 'silent' } else { 'interactive' }) uninstall: msiexec $msiArgs"
+		$proc = Start-Process -FilePath msiexec.exe -ArgumentList $msiArgs -Wait -NoNewWindow -PassThru
+		# 0 = success, 3010 = success but a reboot is required
+		if ($proc.ExitCode -notin 0, 3010) { Write-Log "msiexec exited with code $($proc.ExitCode)" }
 	}
 	else {
 		# Fall back: run the uninstall string as a command
@@ -102,10 +97,10 @@ function Remove-Leftovers {
 	# Common install paths used by Windows Admin Center
 	$paths = @(
 		"$env:ProgramFiles\Windows Admin Center",
-		"$env:ProgramFiles(x86)\Windows Admin Center",
+		"${env:ProgramFiles(x86)}\Windows Admin Center",
 		"$env:ProgramData\Windows Admin Center",
 		"C:\Program Files\Windows Admin Center"
-	) | Where-Object { $_ -ne $null } | Get-Unique
+	) | Select-Object -Unique
 
 	foreach ($p in $paths) {
 		if (Test-Path $p) {
@@ -128,8 +123,10 @@ function Remove-Leftovers {
 		foreach ($s in $svcCandidates) {
 			if ($PSCmdlet.ShouldProcess($s.Name, 'Stop and delete service')) {
 				try { Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue } catch {}
-				try { sc.exe delete $s.Name | Out-Null } catch { Write-Log "Failed to delete service $($s.Name): $($_)" }
-				Write-Log "Removed service: $($s.Name)"
+				# sc.exe reports failure through its exit code, not an exception
+				$scOutput = sc.exe delete $s.Name 2>&1
+				if ($LASTEXITCODE -eq 0) { Write-Log "Removed service: $($s.Name)" }
+				else { Write-Log "Failed to delete service $($s.Name): $scOutput" }
 			}
 		}
 	}
@@ -139,7 +136,7 @@ function Remove-Leftovers {
 	try {
 		Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Windows Admin Center' -or $_.TaskPath -match 'Windows Admin Center' } | ForEach-Object {
 			if ($PSCmdlet.ShouldProcess($_.TaskName, 'Unregister scheduled task')) {
-				Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false -ErrorAction SilentlyContinue
+				Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
 				Write-Log "Unregistered scheduled task: $($_.TaskName)"
 			}
 		}
@@ -163,8 +160,9 @@ function Remove-Leftovers {
 		foreach ($ipport in $portsToTry) {
 			if ($PSCmdlet.ShouldProcess($ipport, 'Delete SSL binding')) {
 				try {
-					netsh http delete sslcert ipport=$ipport 2>$null
-					Write-Log "Deleted SSL binding on $ipport (if it existed)"
+					netsh http delete sslcert ipport=$ipport 2>$null | Out-Null
+					if ($LASTEXITCODE -eq 0) { Write-Log "Deleted SSL binding on $ipport" }
+					else { Write-Log "No SSL binding found on $ipport" }
 				}
 				catch { Write-Log "Failed deleting ssl binding $($ipport): $($_)" }
 			}
@@ -215,8 +213,7 @@ if ($entries.Count -eq 0) {
 }
 else {
 	foreach ($e in $entries) {
-		Write-Log "Found installer entry: $($e.DisplayName) -> $($e.UninstallString)"
-		if ($PSCmdlet.ShouldProcess($e.DisplayName, 'Uninstall')) {
+		Write-Log "Found installer entry: $($e.DisplayName) -> $($e.UninstallString)"		if ($PSCmdlet.ShouldProcess($e.DisplayName, 'Uninstall')) {
 			if ($e.UninstallString) { Run-UninstallString -UninstallString $e.UninstallString }
 		}
 	}
